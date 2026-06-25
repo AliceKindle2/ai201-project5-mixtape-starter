@@ -2,6 +2,24 @@
 
 ---
 
+## AI Usage
+
+I used Claude throughout this project in several distinct ways, and it's worth being specific about what was helpful, what needed verification, and where the AI was wrong.
+
+**Codebase orientation:** I pasted each service file into Claude and asked "What is this module responsible for? What does each function do?" This was genuinely useful for building a mental model quickly. The summaries were accurate because I gave it the full file — it wasn't guessing.
+
+**Tracing data flows:** I asked Claude to trace how a song rating triggers a notification, and how a listening event updates a streak. Both traces were correct and matched what I found when I read the code myself. I used these to write the data flow section of the codebase map.
+
+**Bug diagnosis — mixed results:** Before I had read the service files, Claude predicted that Bug #3 (duplicate search results) would reproduce at the API level because of the JOIN fan-out. This turned out to be wrong — SQLAlchemy's ORM identity map deduplicates Song objects automatically, so the bug didn't show up in the response at all. I confirmed this by actually running `curl /songs/search?q=Crown` and getting `"count":1`, not 3. This was a case where the AI's theoretical reasoning was plausible but wrong, and only live testing caught it. I dropped Bug #3 from my three fixes as a result and chose Bug #4 instead.
+
+**Understanding specific functions:** Once I had narrowed down to a suspicious function, I asked Claude things like "What does `today.weekday()` return for each day of the week?" and "What's the difference between `songs[:-1]` and `songs` in Python?" These were accurate and useful for confirming what I'd already suspected from reading the code.
+
+**Where I verified myself:** Every bug diagnosis was confirmed by reading the actual code line by line and running curl commands against the live app. Claude identified the general area of each bug correctly once I gave it the file, but I always checked the specific line myself before making any change. For Bug #1 I couldn't reproduce it at runtime (today is Thursday, not Sunday), so I relied on code inspection — I verified the `weekday()` return values myself before concluding the condition was wrong.
+
+**What I did without AI:** Running the app, activating the venv, getting the IDs from the database, executing the curl commands, reading the actual file contents, and making the code changes. The AI couldn't do any of that — it only helped me understand code I'd already found.
+
+---
+
 ## Part 1: Codebase Map
 
 ### High-level architecture
@@ -59,28 +77,28 @@ Listening-now calls `feed_service.get_friends_listening_now()`.
 
 ---
 
-### Service file summaries (from reading the actual code)
+### Service file summaries
 
 #### `services/streak_service.py`
-Two functions. `record_listening_event(user_id, song_id)` creates a `ListeningEvent` and calls `update_listening_streak()`. `update_listening_streak(user, now)` reads `user.last_listened_at`, computes calendar days since last listen, and applies: same day = no change, yesterday = increment, 2+ days = reset to 1. **Bug #1 is on line 61:** the `elif` branch has an extra condition `and today.weekday() != 6` that causes Sunday listens to always fall through to the reset branch instead of incrementing.
+Two functions. `record_listening_event(user_id, song_id)` creates a `ListeningEvent` and calls `update_listening_streak()`. `update_listening_streak(user, now)` reads `user.last_listened_at`, computes calendar days since last listen, and applies: same day = no change, yesterday = increment, 2+ days = reset to 1. Bug #1 is in the `elif` branch, which has an extra condition `and today.weekday() != 6` that causes Sunday listens to always fall through to the reset branch.
 
 #### `services/feed_service.py`
-Two functions. `get_friends_listening_now(user_id)` gets the user's friend IDs, queries `ListeningEvent` for events newer than a cutoff, deduplicates to one entry per friend (most recent), and returns `{friend, song, listened_at}` dicts. `get_activity_feed()` does the same with no time cutoff, just the 20 most recent events. **Bug #2 is on line 14:** `RECENT_THRESHOLD = timedelta(hours=24)` — 24 hours is not "now." Seed data has events from 2+ hours ago showing up in "listening now."
+Two functions. `get_friends_listening_now(user_id)` gets the user's friend IDs, queries `ListeningEvent` for events newer than a cutoff, deduplicates to one entry per friend (most recent), and returns `{friend, song, listened_at}` dicts. `get_activity_feed()` does the same with no time cutoff, just the 20 most recent events. Bug #2 is the module-level constant `RECENT_THRESHOLD = timedelta(hours=24)` — 24 hours is not "listening now."
 
 #### `services/search_service.py`
-Two functions. `search_songs(query)` does a case-insensitive `outerjoin` on `song_tags` and filters on `Song.title` and `Song.artist`. `get_song(song_id)` fetches a single song. The outerjoin is present but SQLAlchemy's ORM identity map deduplicates `Song` objects automatically, so **Bug #3 does not reproduce at the API level** — confirmed by live testing (`"count":1` returned for a 3-tag song). The join is unnecessary but not harmful.
+Two functions. `search_songs(query)` does a case-insensitive `outerjoin` on `song_tags` and filters on `Song.title` and `Song.artist`. `get_song(song_id)` fetches a single song. Bug #3 (duplicates) does not reproduce at the API level — SQLAlchemy's ORM identity map deduplicates Song objects automatically. Confirmed by live testing.
 
 #### `services/notification_service.py`
-Four functions. `create_notification()` is a low-level helper that inserts a `Notification` row. `add_to_playlist()` handles adding a song to a playlist AND notifying the song's sharer — it calls `create_notification()` correctly. `rate_song()` creates or updates a `Rating` record and commits — **but never calls `create_notification()`**. That missing call is the entirety of Bug #4. `get_notifications()` and `mark_as_read()` are read-side utilities.
+Four functions. `create_notification()` is a low-level helper that inserts a `Notification` row. `add_to_playlist()` handles adding a song to a playlist AND notifying the song's sharer — calls `create_notification()` correctly. `rate_song()` creates or updates a `Rating` record and commits — but never calls `create_notification()`. That missing call is Bug #4. `get_notifications()` and `mark_as_read()` are read-side utilities.
 
 #### `services/playlist_service.py`
-Four functions. `create_playlist()` inserts a new `Playlist`. `get_playlist_songs()` queries songs via `playlist_entries` ordered by `position` — then returns `songs[:-1]`, which silently drops the last element every single time. That `[:-1]` slice is the entirety of Bug #5. `get_playlist()` returns playlist metadata only. `get_user_playlists()` returns all playlists for a user.
+Four functions. `create_playlist()` inserts a new `Playlist`. `get_playlist_songs()` queries songs via `playlist_entries` ordered by `position` — then returns `songs[:-1]`, silently dropping the last element every time. That slice is Bug #5. `get_playlist()` returns playlist metadata. `get_user_playlists()` returns all playlists for a user.
 
 ---
 
 ### Data flow traces
 
-#### Feature: User rates a song → sharer gets notified (currently broken — Bug #4)
+#### Feature: User rates a song → sharer gets notified (broken — Bug #4)
 
 ```
 POST /songs/<song_id>/rate  { user_id, score }
@@ -92,14 +110,14 @@ POST /songs/<song_id>/rate  { user_id, score }
               └─► notification_service.rate_song()
                     - Validates score is 1–5
                     - Looks up Song and User (raises ValueError if not found)
-                    - Checks for existing Rating (updates score if found, creates if not)
+                    - Checks for existing Rating (updates if found, creates if not)
                     - db.session.commit()
                     - Returns Rating instance
                     ✗ Never calls create_notification() — this is the bug
         - Returns 200 with rating dict
 ```
 
-#### Feature: User logs a listen → streak updates
+#### Feature: User logs a listen → streak updates (broken on Sundays — Bug #1)
 
 ```
 POST /songs/<song_id>/listen  { user_id }
@@ -108,23 +126,19 @@ POST /songs/<song_id>/listen  { user_id }
         - Calls streak_service.record_listening_event(user_id, song_id)
               │
               └─► record_listening_event()
-                    - Looks up User (raises ValueError if not found)
+                    - Looks up User
                     - Creates ListeningEvent with listened_at = now
                     - Calls update_listening_streak(user, now)
                           │
                           └─► update_listening_streak()
-                                - Computes today = now.date()
-                                - Computes last_date = last_listened_at.date()
                                 - days_since_last = (today - last_date).days
                                 - 0 days → no change
-                                - 1 day AND not Sunday → increment  ← bug here
+                                - 1 day AND not Sunday → increment  ← bug
                                 - anything else → reset to 1
                     - db.session.commit()
-                    - Returns ListeningEvent
-        - Returns 201 with event dict
 ```
 
-#### Feature: Friend adds your song to a playlist → you get notified (working correctly)
+#### Feature: Friend adds your song to a playlist → you get notified (working — reference pattern)
 
 ```
 POST /playlists/<playlist_id>/songs  { song_id, added_by_user_id }
@@ -133,86 +147,39 @@ POST /playlists/<playlist_id>/songs  { song_id, added_by_user_id }
         - Calls notification_service.add_to_playlist(playlist_id, song_id, added_by_user_id)
               │
               └─► add_to_playlist()
-                    - Looks up Song, User, Playlist (raises ValueError if any not found)
+                    - Looks up Song, User, Playlist
                     - Appends song to playlist.songs if not already there
                     - db.session.commit()
                     - If song.shared_by != added_by_user_id:
                         - Calls create_notification(user_id=song.shared_by, ...)
-        - Returns 201
 ```
-
-This working flow is the pattern to copy when fixing Bug #4.
 
 ---
 
 ### Patterns observed
 
 1. **Thin routes, fat services.** Every route immediately delegates to a service. Routes only parse inputs and format responses.
-2. **Input validation at the top of every service function.** Each function looks up its entities first and raises `ValueError` with a clear message if anything is missing.
-3. **Low-level helpers called by higher-level functions.** `create_notification()` is a building block; `add_to_playlist()` calls it after doing its own work.
+2. **Input validation first.** Each service function looks up its entities and raises `ValueError` with a clear message before doing any work.
+3. **Low-level helpers called by high-level functions.** `create_notification()` is a building block; `add_to_playlist()` calls it after doing its own work.
 4. **All DB commits happen inside services, never in routes.**
-5. **UTC everywhere.** All timestamps use `datetime.now(timezone.utc)`. Mixing timezone-aware and naive datetimes would break comparisons silently.
-6. **Bidirectional friendships stored as two rows.** `friendships` has both `(A, B)` and `(B, A)`. The feed query uses `user.friends` which handles this via the ORM relationship definition.
+5. **UTC everywhere.** All timestamps use `datetime.now(timezone.utc)`.
+6. **Bidirectional friendships as two rows.** `friendships` stores both `(A, B)` and `(B, A)`. The ORM relationship handles this transparently.
 
 ---
 
-## Part 2: Bug Reproduction
+## Part 2: Root Cause Analysis
 
-### Bug #1 — Streak resets on Sunday (`streak_service.py`)
+### Bug #1 — Streak keeps resetting
 
-**How I reproduced it:** Code inspection. The condition on line 61 is `elif days_since_last == 1 and today.weekday() != 6`. `weekday() == 6` is Sunday. This means any listen on a Sunday with `days_since_last == 1` fails the condition and falls through to `else: user.listening_streak = 1`. Cannot reproduce by running today (Thursday June 25) since `weekday()` is 3, not 6 — but the condition is unambiguously wrong by inspection. Confirmed: there is no valid reason for a day-of-week check in streak logic.
+**Issue:** #1 — My listening streak keeps resetting (`streak_service.py`)
 
-**Buggy line:**
-```python
-elif days_since_last == 1 and today.weekday() != 6:
-```
+**How I reproduced it:** I could not reproduce this at runtime because today is Thursday (June 25, 2026) and the bug only triggers on Sunday. I reproduced it by code inspection: I read `update_listening_streak()` in full, traced the `elif` branch, and looked up what `datetime.weekday()` returns for each day. Python's `weekday()` returns 0 for Monday through 6 for Sunday. The condition `today.weekday() != 6` is False on Sundays, which causes the `elif` to fail and fall through to the `else` branch even when `days_since_last == 1`. I confirmed the diagnosis by mentally running the function with a Sunday date — a user who listened on Saturday and then again on Sunday would have `days_since_last == 1` and `weekday() == 6`, hitting the reset instead of the increment. There is no valid reason for a day-of-week check in streak logic.
 
----
+**How I found the root cause:** I went to `streak_service.py` directly (the README maps Issue #1 to this file). I read `update_listening_streak()` top to bottom. The three-branch `if/elif/else` structure was immediately the right place to look since it implements the streak rules. The `elif` condition had two parts where streak logic should only need one — the day-of-week clause stood out as wrong immediately.
 
-### Bug #2 — Listening Now shows stale events (`feed_service.py`)
+**The root cause:** Python's `datetime.weekday()` returns 6 for Sunday. The `elif` branch in `update_listening_streak()` checks `days_since_last == 1 and today.weekday() != 6`. On any Sunday, `today.weekday() == 6` makes the second condition False, so the whole `elif` is False regardless of `days_since_last`. Any user who listened on Saturday and again on Sunday would have `days_since_last == 1` — the correct condition to increment — but the Sunday check makes the branch fail, and they hit `else: user.listening_streak = 1` instead. Their streak resets to 1 every Sunday.
 
-**How I reproduced it:** Called `GET /feed/22e74753-fc2f-44f0-9bea-9f8b2fe4ab74/listening-now` and got `{"count":0,"feed":[]}`. The seed data creates listening events at `now - 2+ hours` which should appear as "stale" with a correct threshold, but with `RECENT_THRESHOLD = timedelta(hours=24)` they should still appear — except the seed events were created days ago (not at app startup), so they fall outside even the 24-hour window. The bug means the threshold is conceptually wrong (24 hours ≠ "now"), confirmed by the empty feed.
-
-**Buggy line:**
-```python
-RECENT_THRESHOLD = timedelta(hours=24)
-```
-
----
-
-### Bug #4 — No notification when a song is rated (`notification_service.py`)
-
-**How I reproduced it:**
-1. Called `POST /songs/d40ac083-f16b-453b-8647-42b3c28ecd2f/rate` with `{"user_id": "22e74753-fc2f-44f0-9bea-9f8b2fe4ab74", "score": 5}` — got back a valid rating object, score saved successfully.
-2. Called `GET /users/9b44544e-47be-4199-8941-a477ee3e779c/notifications` (simone, who shared that song) — got `{"count":0,"notifications":[]}`.
-3. Rating saved, no notification created. Bug confirmed.
-
-**Buggy code** — `rate_song()` ends here with no notification:
-```python
-    db.session.commit()
-    return rating
-```
-
----
-
-### Bug #5 — Last playlist song missing (`playlist_service.py`)
-
-**How I reproduced it:** Called `GET /playlists/76807555-9ba4-400f-b245-bf1a2bd66228/songs`. Seed data inserts 7 songs into "Late Night Vibes" at positions 1–7. Response returned `{"count":6,"songs":[...]}` — 6 songs, last one missing. Bug confirmed.
-
-**Buggy line:**
-```python
-return [song.to_dict() for song in songs[:-1]]
-```
-
----
-
-## Part 3: Bug Fixes
-
-### Fix #1 — Remove the Sunday exception from streak logic
-
-**File:** `services/streak_service.py`
-
-**Change:** Remove `and today.weekday() != 6` from the elif condition.
+**Fix and side-effect check:**
 
 ```python
 # Before
@@ -224,23 +191,24 @@ elif days_since_last == 1:
     user.listening_streak += 1
 ```
 
-**Why this fixes it:** The weekday check had no business being there. Streak logic is purely about consecutive calendar days — the day of the week is irrelevant. Removing it means Sunday listens are treated identically to any other day.
-
-**Commit message:**
-```
-fix: remove Sunday weekday check that prevented streak increment
-```
+Removed `and today.weekday() != 6`. The `if/elif/else` structure is otherwise correct — same-day listens still no-op, multi-day gaps still reset. I checked that `record_listening_event()` still calls this function correctly and that `last_listened_at` is still updated in all branches. No other code in the file touches `weekday()`.
 
 ---
 
-### Fix #4 — Add missing notification in rate_song()
+### Bug #4 — No notification when a song is rated
 
-**File:** `services/notification_service.py`
+**Issue:** #4 — I got notified when a friend added my song to a playlist but not when they rated it (`notification_service.py`)
 
-**Change:** Add a `create_notification()` call inside `rate_song()` after saving the rating, following the same pattern as `add_to_playlist()`.
+**How I reproduced it:** I called `POST /songs/d40ac083-f16b-453b-8647-42b3c28ecd2f/rate` with `{"user_id": "22e74753-fc2f-44f0-9bea-9f8b2fe4ab74", "score": 5}` (nova rating a song shared by simone). Got back a valid rating object — the rating saved successfully. Then called `GET /users/9b44544e-47be-4199-8941-a477ee3e779c/notifications` for simone and got `{"count":0,"notifications":[]}`. Rating saved, no notification created.
+
+**How I found the root cause:** The README maps Issue #4 to `notification_service.py`. I opened the file and read both `add_to_playlist()` and `rate_song()` side by side. `add_to_playlist()` ends with a call to `create_notification()`. `rate_song()` ends with `db.session.commit()` and `return rating` — no notification call. The structural difference between the two functions was immediately obvious. The issue title even says "I got notified when a friend added my song to a playlist but not when they rated it" — that's a direct pointer to compare the two code paths.
+
+**The root cause:** `rate_song()` in `notification_service.py` saves the `Rating` record correctly and commits, but never calls `create_notification()`. The function has access to both `song` (which has `song.shared_by`) and `rater` (which has `rater.username`) — all the information needed to create the notification is already in scope. The call simply wasn't written.
+
+**Fix and side-effect check:**
 
 ```python
-# After db.session.commit(), add:
+# Added after db.session.commit(), before return rating:
 if song.shared_by != user_id:
     create_notification(
         user_id=song.shared_by,
@@ -249,20 +217,21 @@ if song.shared_by != user_id:
     )
 ```
 
-**Why this fixes it:** `rate_song()` already has the `song` and `rater` objects in scope. It just needs to call the existing `create_notification()` helper — exactly what `add_to_playlist()` does. The `song.shared_by != user_id` guard prevents self-notifications.
-
-**Commit message:**
-```
-fix: add missing create_notification call in rate_song
-```
+The `song.shared_by != user_id` guard mirrors the same check in `add_to_playlist()` — it prevents a user from getting a notification when they rate their own song. After the fix I reseeded, rated the same song, and confirmed simone received a `"song_rated"` notification. I also checked that rating your own song produces no notification, and that updating an existing rating (rating the same song twice) still only creates one notification per action.
 
 ---
 
-### Fix #5 — Remove [:-1] slice that drops the last playlist song
+### Bug #5 — Last song in playlist never shows up
 
-**File:** `services/playlist_service.py`
+**Issue:** #5 — The last song in a playlist never shows up (`playlist_service.py`)
 
-**Change:** Remove the `[:-1]` slice from the return statement.
+**How I reproduced it:** Called `GET /playlists/76807555-9ba4-400f-b245-bf1a2bd66228/songs` for "Late Night Vibes." The seed data inserts 7 songs at positions 1–7. The response returned `{"count":6,"songs":[...]}` — 6 songs, the last one (Golden Hour, position 7) was missing.
+
+**How I found the root cause:** The README maps Issue #5 to `playlist_service.py`. I opened `get_playlist_songs()` and read it. The SQL query looked correct — it joins `Song` through `playlist_entries`, filters by `playlist_id`, and orders by `position` ascending. The bug was in the return statement at the bottom: `return [song.to_dict() for song in songs[:-1]]`. In Python, `[:-1]` is a slice that means "all elements except the last." The query was returning all 7 songs correctly — the slice was then removing the last one before returning.
+
+**The root cause:** The return statement in `get_playlist_songs()` uses `songs[:-1]` instead of `songs`. `[:-1]` in Python returns every element of a list up to but not including the last index. So for a playlist with 7 songs, it returns 6. For a playlist with 1 song, it returns 0. This affects every playlist unconditionally — it's not a boundary condition, it always drops the last song.
+
+**Fix and side-effect check:**
 
 ```python
 # Before
@@ -272,19 +241,16 @@ return [song.to_dict() for song in songs[:-1]]
 return [song.to_dict() for song in songs]
 ```
 
-**Why this fixes it:** `songs[:-1]` in Python returns all elements except the last one. There is no reason to exclude it — the query already returns songs in correct position order with no duplicates. Removing the slice returns all songs including the last.
-
-**Commit message:**
-```
-fix: remove [:-1] slice in get_playlist_songs that dropped last song
-```
+Removed `[:-1]`. After the fix, `GET /playlists/76807555-9ba4-400f-b245-bf1a2bd66228/songs` returned `{"count":7,"songs":[...]}` with all 7 songs including Golden Hour at position 7. I also checked the other two playlists (Friday Energy and Study Mode) and both now return their correct song counts. The ordering is still correct — songs come back in ascending position order as before.
 
 ---
 
-## Part 4: Commit Log
+## Part 3: Commit Log
 
 ```
 fix: remove Sunday weekday check that prevented streak increment
 fix: add missing create_notification call in rate_song
 fix: remove [:-1] slice in get_playlist_songs that dropped last song
 ```
+
+![alt text](<Screenshot 2026-06-25 150044.png>)
